@@ -4,10 +4,12 @@ scanner.py - Scans Claude Code JSONL transcript files and stores data in SQLite.
 
 import json
 import os
+import sys
 import glob
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
+from urllib.parse import unquote, urlparse
 
 # Single source of truth for the app version reported by the CLI (`--version`)
 # and the dashboard footer. CHANGELOG.md is the canonical version reference, but
@@ -15,7 +17,7 @@ from datetime import datetime, timezone
 # runtime version has to live here as a constant. Keep this in lockstep with the
 # top CHANGELOG heading and vscode-extension/package.json (a parity test guards
 # all three; see tests/test_version.py).
-VERSION = "1.5.8"
+VERSION = "1.6.0"
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
@@ -36,6 +38,27 @@ def _model_priority(model):
         if keyword in m:
             return priority
     return 0
+
+
+# Haiku 5.5 bills a request whose prompt is over 100K tokens at 5x on every
+# rate (cli.py LONG_PROMPT_MULTIPLIER). Costs are priced from aggregates, so
+# each priced aggregate also carries the token sums of those long-prompt turns.
+LONG_PROMPT_MODEL_PREFIX = "claude-haiku-5-5"
+LONG_PROMPT_THRESHOLD = 100_000
+
+
+def long_prompt_sums_sql(alias=""):
+    """SQL columns long_input ... long_cache_creation_1h: the token sums over
+    the long-prompt turns only. `alias` is the turns table prefix, e.g. "t."."""
+    is_long = (
+        f"{alias}model LIKE '{LONG_PROMPT_MODEL_PREFIX}%' AND "
+        f"{alias}input_tokens + {alias}cache_read_tokens + {alias}cache_creation_tokens"
+        f" > {LONG_PROMPT_THRESHOLD}"
+    )
+    return ",\n            ".join(
+        f"SUM(CASE WHEN {is_long} THEN {alias}{name}_tokens ELSE 0 END) as long_{name}"
+        for name in ("input", "output", "cache_read", "cache_creation", "cache_creation_1h")
+    )
 
 
 def get_db(db_path=DB_PATH):
@@ -105,6 +128,34 @@ def init_db(conn):
             value TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS skill_events (
+            uuid        TEXT PRIMARY KEY,
+            session_id  TEXT,
+            timestamp   TEXT,
+            kind        TEXT,
+            skill       TEXT,
+            source      TEXT,
+            load_chars  INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_skill_events_session
+            ON skill_events(session_id, timestamp);
+
+        -- One row per GitHub Copilot Chat request (see scan_copilot).
+        CREATE TABLE IF NOT EXISTS copilot_requests (
+            request_id    TEXT PRIMARY KEY,
+            session_id    TEXT,
+            workspace     TEXT,
+            title         TEXT,
+            timestamp     TEXT,
+            model         TEXT,
+            prompt_tokens INTEGER,
+            output_tokens INTEGER,
+            credits       REAL,
+            elapsed_ms    INTEGER,
+            rounds        INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_copilot_session ON copilot_requests(session_id);
+
         CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
         CREATE INDEX IF NOT EXISTS idx_turns_timestamp ON turns(timestamp);
         CREATE INDEX IF NOT EXISTS idx_sessions_first ON sessions(first_timestamp);
@@ -120,7 +171,14 @@ def init_db(conn):
     # of 1.25x. Rows scanned before it existed are filled once by
     # _backfill_cache_1h (scan(), schema_meta 'cache_1h_backfill_done').
     _ensure_column(conn, "turns", "cache_creation_1h_tokens", "INTEGER DEFAULT 0")
-    _ensure_column(conn, "sessions", "total_cache_creation_1h", "INTEGER DEFAULT 0")
+    conn.execute("BEGIN IMMEDIATE")
+    if _ensure_column(conn, "sessions", "total_cache_creation_1h", "INTEGER DEFAULT 0"):
+        conn.execute("""
+            UPDATE sessions SET total_cache_creation_1h = COALESCE(
+                (SELECT SUM(cache_creation_1h_tokens) FROM turns
+                 WHERE turns.session_id = sessions.session_id), 0)
+        """)
+    conn.commit()
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_subagent ON turns(is_subagent)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_agent_id ON turns(agent_id)")
     # Session topic (from custom-title / ai-title records; added in a later
@@ -234,6 +292,110 @@ def _backfill_topics(conn, jsonl_files):
     return len(titles)
 
 
+SKILL_BODY_PREFIX = "Base directory for this skill:"
+
+
+def _is_project_skill_dir(base_dir):
+    """True unless the skill lives under ~/.claude or ~/.agents (user-level
+    skills and plugin skills, which Claude Code caches in ~/.claude/plugins).
+    base_dir must already be normalized to forward slashes."""
+    norm = base_dir.lower()
+    home = str(Path.home()).replace("\\", "/").rstrip("/").lower()
+    return not any(norm.startswith(f"{home}/{d}/") for d in (".claude", ".agents"))
+
+
+def _user_text(record):
+    """Return the text of a user record's message, or None if it carries a
+    tool_result (a tool reply, not something the user typed)."""
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    texts = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "tool_result":
+            return None
+        if item.get("type") == "text":
+            texts.append(item.get("text") or "")
+    return "\n".join(texts) if texts else None
+
+
+def extract_skill_event(record):
+    """Classify a main-thread user record as a skill load or a real prompt.
+
+    Both the Skill tool and a typed /skill-name inject the SKILL.md body as an
+    isMeta user record starting "Base directory for this skill: <path>"; the
+    tool path also sets sourceToolUseID. Only project skills are kept. A real
+    prompt (non-meta user text) is recorded so the dashboard knows where a
+    skill's active window ends — its text is not stored.
+    """
+    if record.get("type") != "user" or record.get("isSidechain"):
+        return None
+    uuid, session_id = record.get("uuid"), record.get("sessionId")
+    if not uuid or not session_id:
+        return None
+    text = _user_text(record)
+    if text is None:
+        return None
+    event = {"uuid": uuid, "session_id": session_id,
+             "timestamp": record.get("timestamp", ""),
+             "kind": "prompt", "skill": None, "source": None, "load_chars": None}
+    if record.get("isMeta"):
+        if not text.startswith(SKILL_BODY_PREFIX):
+            return None
+        first_line = text[len(SKILL_BODY_PREFIX):].split("\n", 1)[0]
+        base_dir = first_line.strip().replace("\\", "/").rstrip("/")
+        if not _is_project_skill_dir(base_dir):
+            return None
+        event.update(kind="skill",
+                     skill=base_dir.rsplit("/", 1)[-1],
+                     source="auto" if record.get("sourceToolUseID") else "user",
+                     load_chars=len(text))
+    return event
+
+
+def parse_skill_events(filepath, skip_lines=0):
+    """Read skill-load and prompt events from a transcript, past skip_lines."""
+    events = []
+    try:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                # Cheap prefilter: every event is a user record.
+                if n <= skip_lines or '"user"' not in line:
+                    continue
+                try:
+                    event = extract_skill_event(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                if event:
+                    events.append(event)
+    except Exception as e:
+        print(f"  Warning: error reading {filepath}: {e}")
+    return events
+
+
+def insert_skill_events(conn, events):
+    conn.executemany("""
+        INSERT OR IGNORE INTO skill_events
+            (uuid, session_id, timestamp, kind, skill, source, load_chars)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, [(e["uuid"], e["session_id"], e["timestamp"], e["kind"],
+           e["skill"], e["source"], e["load_chars"]) for e in events])
+
+
+def _backfill_skill_events(conn):
+    """One-time skill-event backfill for transcripts already in processed_files
+    (an incremental scan would never revisit them). Gated in scan()."""
+    paths = [r["path"] for r in conn.execute("SELECT path FROM processed_files")]
+    for path in paths:
+        if os.path.exists(path):
+            insert_skill_events(conn, parse_skill_events(path))
+    conn.commit()
+
+
 def _backfill_agent_types(conn, jsonl_files):
     """One-time backfill of subagent names for a DB scanned before attribution.
 
@@ -317,14 +479,6 @@ def _repair_unknown_projects(conn):
     if fixed:
         conn.executemany("UPDATE sessions SET project_name = ? WHERE session_id = ?", fixed)
     return len(fixed)
-
-
-def _cache_1h_tokens(usage):
-    """The 1-hour-TTL share of a response's cache writes (0 when not split)."""
-    breakdown = usage.get("cache_creation") if isinstance(usage, dict) else None
-    if not isinstance(breakdown, dict):
-        return 0
-    return breakdown.get("ephemeral_1h_input_tokens", 0) or 0
 
 
 def _backfill_cache_1h(conn, jsonl_files):
@@ -434,7 +588,10 @@ def extract_agent_dispatch(record):
         return None
     agent_id = tur.get("agentId")
     agent_type = tur.get("agentType")
-    if not agent_id or not agent_type:
+    is_async = bool(tur.get("isAsync"))
+    # A background (async) launch has no agentType and no stats yet; its type
+    # comes from the subagent's .meta.json (see _agents_from_meta).
+    if not agent_id or not (agent_type or is_async):
         return None
     return {
         "source": "dispatch",
@@ -442,11 +599,36 @@ def extract_agent_dispatch(record):
         "agent_type": agent_type,
         "dispatched_in_session": record.get("sessionId"),
         "completed_at": record.get("timestamp", ""),
-        "status": tur.get("status"),
+        "status": None if is_async else tur.get("status"),
         "total_tokens": tur.get("totalTokens"),
         "total_duration_ms": tur.get("totalDurationMs"),
         "tool_use_count": tur.get("totalToolUseCount"),
     }
+
+
+def _agents_from_meta(jsonl_files):
+    """Agent types from subagents/agent-<id>.meta.json files.
+
+    Background agents launch with no agentType on the parent record; Claude
+    Code writes it to the meta file beside the subagent transcript instead.
+    Read on every scan (the files are tiny), so already-scanned agents get
+    their type too.
+    """
+    agents = []
+    for p in jsonl_files:
+        path = Path(p)
+        if path.parent.name != "subagents" or not path.stem.startswith("agent-"):
+            continue
+        try:
+            meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if meta.get("agentType"):
+            agents.append({"source": "meta",
+                           "agent_id": path.stem[len("agent-"):],
+                           "agent_type": meta["agentType"],
+                           "dispatched_in_session": path.parent.parent.name})
+    return agents
 
 
 def extract_agent_attribution(record):
@@ -477,17 +659,15 @@ def extract_agent_attribution(record):
 def upsert_agents(conn, agents):
     """Insert or update agent metadata, routed by each record's ``source``.
 
-    Full dispatch records (from the parent's ``toolUseResult``) overwrite every
-    column — last write wins per agent_id, as before. Attribution records carry
-    a name only, and never clobber a name already learned from a dispatch.
-    Dispatches are applied first so that ordering is independent of the order
-    files happen to be scanned in.
+    Dispatch records update non-null fields. Attribution and metadata records
+    fill missing names without clobbering a name learned from a dispatch.
     """
     if not agents:
         return
 
-    dispatches = [a for a in agents if a.get("source", "dispatch") != "attribution"]
+    dispatches = [a for a in agents if a.get("source", "dispatch") == "dispatch"]
     attributions = [a for a in agents if a.get("source") == "attribution"]
+    metadata = [a for a in agents if a.get("source") == "meta"]
 
     if dispatches:
         conn.executemany("""
@@ -496,13 +676,13 @@ def upsert_agents(conn, agents):
                  status, total_tokens, total_duration_ms, tool_use_count)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(agent_id) DO UPDATE SET
-                agent_type            = excluded.agent_type,
-                dispatched_in_session = excluded.dispatched_in_session,
-                completed_at          = excluded.completed_at,
-                status                = excluded.status,
-                total_tokens          = excluded.total_tokens,
-                total_duration_ms     = excluded.total_duration_ms,
-                tool_use_count        = excluded.tool_use_count
+                agent_type            = COALESCE(NULLIF(excluded.agent_type, ''), agents.agent_type),
+                dispatched_in_session = COALESCE(excluded.dispatched_in_session, agents.dispatched_in_session),
+                completed_at          = COALESCE(excluded.completed_at, agents.completed_at),
+                status                = COALESCE(excluded.status, agents.status),
+                total_tokens          = COALESCE(excluded.total_tokens, agents.total_tokens),
+                total_duration_ms     = COALESCE(excluded.total_duration_ms, agents.total_duration_ms),
+                tool_use_count        = COALESCE(excluded.tool_use_count, agents.tool_use_count)
         """, [
             (a["agent_id"], a["agent_type"], a.get("dispatched_in_session"),
              a.get("completed_at"), a.get("status"),
@@ -520,6 +700,16 @@ def upsert_agents(conn, agents):
                 agent_type = COALESCE(NULLIF(agents.agent_type, ''), excluded.agent_type)
         """, [(a["agent_id"], a["agent_type"]) for a in attributions])
 
+    if metadata:
+        conn.executemany("""
+            INSERT INTO agents (agent_id, agent_type, dispatched_in_session)
+            VALUES (?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                agent_type = COALESCE(NULLIF(agents.agent_type, ''), excluded.agent_type),
+                dispatched_in_session = COALESCE(agents.dispatched_in_session, excluded.dispatched_in_session)
+        """, [(a["agent_id"], a["agent_type"], a["dispatched_in_session"])
+              for a in metadata])
+
 
 def _complete_lines(stream):
     """Yield terminated lines and a final JSON object even without a newline."""
@@ -536,6 +726,17 @@ def _complete_lines(stream):
             yield line_number, line
         # A later read could see a newline appended to the record we just counted.
         return
+
+
+def _cache_1h_tokens(usage):
+    """Return the 1-hour-TTL part of a usage block's cache-creation tokens.
+
+    Never more than cache_creation_input_tokens, so the 5-minute part
+    (total minus this) cannot go negative.
+    """
+    detail = usage.get("cache_creation")
+    one_hour = (detail.get("ephemeral_1h_input_tokens", 0) or 0) if isinstance(detail, dict) else 0
+    return max(0, min(one_hour, usage.get("cache_creation_input_tokens", 0) or 0))
 
 
 def parse_jsonl_file(filepath):
@@ -848,7 +1049,151 @@ def insert_turns(conn, turns):
     ])
 
 
-def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
+# ── GitHub Copilot Chat (VS Code) ───────────────────────────────────────────
+# VS Code saves each Copilot chat as a JSONL change log in
+# <User>/workspaceStorage/<hash>/chatSessions/ (or globalStorage/
+# emptyWindowChatSessions/ when no folder is open). Line 1 (kind 0) is a full
+# snapshot; later lines patch it: kind 1 sets the value at path k, kind 2
+# appends v to the array at k (after cutting it to index i, when given).
+# Token meaning, checked against real logs: completionTokens is the total over
+# all tool-call rounds of a request; promptTokens is one call's prompt (the
+# context size), not a sum. copilotCredits is the unit Copilot bills.
+
+def _vscode_user_dirs():
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return [base / name / "User" for name in ("Code", "Code - Insiders", "VSCodium")]
+
+
+# Read at call time (not frozen as a default arg) so tests can patch it.
+COPILOT_DIRS = _vscode_user_dirs()
+
+
+def replay_copilot_chat(filepath):
+    """Apply a chat's change log and return the final chat state (a dict)."""
+    state = {}
+    with open(filepath, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            kind, path, value = rec.get("kind"), rec.get("k") or [], rec.get("v")
+            if kind == 0:
+                state = value
+                continue
+            target = state
+            for key in path[:-1]:
+                target = target[key]
+            if kind == 1:
+                target[path[-1]] = value
+            elif kind == 2:
+                arr = target[path[-1]]
+                if "i" in rec:
+                    del arr[rec["i"]:]
+                arr.extend(value)
+    return state
+
+
+def _copilot_workspace(chat_file):
+    """Friendly name of the folder a chat belongs to, from workspace.json."""
+    ws_json = Path(chat_file).parent.parent / "workspace.json"
+    try:
+        info = json.loads(ws_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "(no folder)"
+    uri = info.get("folder") or info.get("workspace") or ""
+    path = unquote(urlparse(uri).path)
+    if len(path) > 2 and path[0] == "/" and path[2] == ":":  # /c:/Users/... on Windows
+        path = path[1:]
+    return project_name_from_cwd(path)
+
+
+def _ms_to_iso(ms):
+    """Epoch ms -> the same ISO-8601 UTC form Claude Code uses (…T..:..:..mmmZ)."""
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(ms) % 1000:03d}Z"
+
+
+def parse_copilot_chat(filepath):
+    """Return (session_id, request rows) for one Copilot chat file."""
+    state = replay_copilot_chat(filepath)
+    session_id = state.get("sessionId") or Path(filepath).stem
+    requests = state.get("requests") or []
+    questions = [((q.get("message") or {}).get("text") or "").strip() for q in requests]
+    title = state.get("customTitle") or next((t for t in questions if t), "")[:80]
+    workspace = _copilot_workspace(filepath)
+    rows = []
+    for q in requests:
+        prompt, output, credits = q.get("promptTokens"), q.get("completionTokens"), q.get("copilotCredits")
+        if (prompt is None and output is None and credits is None) or not q.get("timestamp"):
+            continue  # cancelled before the model answered
+        meta = (q.get("result") or {}).get("metadata") or {}
+        model = meta.get("resolvedModel") or q.get("modelId") or "unknown"
+        if model.startswith("copilot/"):
+            model = model[len("copilot/"):]
+        rows.append({
+            "request_id": q.get("requestId") or f"{session_id}:{q['timestamp']}",
+            "session_id": session_id, "workspace": workspace, "title": title,
+            "timestamp": _ms_to_iso(q["timestamp"]), "model": model,
+            "prompt_tokens": prompt or 0, "output_tokens": output or 0,
+            "credits": credits or 0.0, "elapsed_ms": q.get("elapsedMs") or 0,
+            "rounds": len(meta.get("toolCallRounds") or []),
+        })
+    return session_id, rows
+
+
+def _copilot_chat_files(user_dirs):
+    files = []
+    for d in map(Path, user_dirs):
+        files += glob.glob(str(d / "workspaceStorage" / "*" / "chatSessions" / "*.jsonl"))
+        files += glob.glob(str(d / "globalStorage" / "emptyWindowChatSessions" / "*.jsonl"))
+    return sorted(files)
+
+
+def scan_copilot(conn, user_dirs, verbose=False):
+    """Ingest new or changed Copilot chat files. Returns the number of files read.
+
+    A changed chat is re-read whole (the files are small) and its rows are
+    replaced, so edits and undone requests are reflected. Rows of chats whose
+    file is gone are kept, like Claude history after transcript pruning.
+    """
+    read = 0
+    for filepath in _copilot_chat_files(user_dirs):
+        try:
+            mtime = os.path.getmtime(filepath)
+        except OSError:
+            continue
+        row = conn.execute("SELECT mtime FROM processed_files WHERE path = ?", (filepath,)).fetchone()
+        if row and abs(row["mtime"] - mtime) < 0.01:
+            continue
+        try:
+            session_id, rows = parse_copilot_chat(filepath)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+            if verbose:
+                print(f"  Warning: skipped Copilot chat {filepath}: {e}")
+            continue
+        conn.execute("DELETE FROM copilot_requests WHERE session_id = ?", (session_id,))
+        conn.executemany("""
+            INSERT OR REPLACE INTO copilot_requests
+                (request_id, session_id, workspace, title, timestamp, model,
+                 prompt_tokens, output_tokens, credits, elapsed_ms, rounds)
+            VALUES (:request_id, :session_id, :workspace, :title, :timestamp, :model,
+                    :prompt_tokens, :output_tokens, :credits, :elapsed_ms, :rounds)
+        """, rows)
+        conn.execute("INSERT OR REPLACE INTO processed_files (path, mtime, lines) VALUES (?, ?, 0)",
+                     (filepath, mtime))
+        conn.commit()
+        read += 1
+        if verbose:
+            print(f"  [COPILOT] {filepath} ({len(rows)} requests)")
+    return read
+
+
+def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True, copilot_dirs=None):
     conn = get_db(db_path)
     init_db(conn)
 
@@ -880,6 +1225,13 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         conn.commit()
         if verbose and filled:
             print(f"Backfilled topic for {filled} existing session(s).")
+
+    # Same idea for project-skill events (added after topics): fill them in for
+    # transcripts that were processed before the skill_events table existed.
+    if _meta_get(conn, "skill_backfill_done") != "1":
+        _backfill_skill_events(conn)
+        _meta_set(conn, "skill_backfill_done", "1")
+        conn.commit()
 
     # One-time backfill of the 1-hour cache-write split for turns stored before
     # the column existed (same gating as the topic backfill above).
@@ -931,6 +1283,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             # New file: full parse (single read, returns line count)
             session_metas, turns, agents, line_count = parse_jsonl_file(filepath)
             upsert_agents(conn, agents)
+            insert_skill_events(conn, parse_skill_events(filepath))
 
             if turns or session_metas:
                 sessions = aggregate_sessions(session_metas, turns)
@@ -1085,6 +1438,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
 
             new_turns = turns_no_id + list(seen_messages.values())
             upsert_agents(conn, list(agents.values()))
+            insert_skill_events(conn, parse_skill_events(filepath, skip_lines=old_lines))
 
             if new_turns or new_session_metas:
                 sessions = aggregate_sessions(list(new_session_metas.values()), new_turns)
@@ -1112,6 +1466,15 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
     if _repair_unknown_projects(conn):
         conn.commit()
 
+    upsert_agents(conn, _agents_from_meta(jsonl_files))
+    conn.commit()
+
+    # Copilot chats: on by default, off when the caller points the scan at a
+    # custom transcripts dir (tests, --projects-dir) unless it passes dirs too.
+    if copilot_dirs is None:
+        copilot_dirs = COPILOT_DIRS if projects_dir is None and projects_dirs is None else []
+    copilot_files = scan_copilot(conn, copilot_dirs, verbose)
+
     if verbose:
         print(f"\nScan complete:")
         print(f"  New files:     {new_files}")
@@ -1119,10 +1482,11 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         print(f"  Skipped files: {skipped_files}")
         print(f"  Turns added:   {total_turns}")
         print(f"  Sessions seen: {len(total_sessions)}")
+        print(f"  Copilot chats: {copilot_files} read")
 
     conn.close()
     return {"new": new_files, "updated": updated_files, "skipped": skipped_files,
-            "turns": total_turns, "sessions": len(total_sessions)}
+            "turns": total_turns, "sessions": len(total_sessions), "copilot": copilot_files}
 
 
 if __name__ == "__main__":

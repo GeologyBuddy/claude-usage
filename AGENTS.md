@@ -65,7 +65,7 @@ A conditional unique index on `turns.message_id` (where non-empty) lets `insert_
 
 ### Non-obvious invariants
 
-These three things will bite you if you don't know them:
+These five things will bite you if you don't know them:
 
 1. **Streaming dedupe by `message.id`.** Claude Code writes multiple JSONL records per API response — only the *last* one for a given `message.id` has the final usage tallies. `parse_jsonl_file` keeps the last record per `message_id` in a dict; earlier records are discarded. Don't sum across records of the same `message_id`.
 
@@ -73,11 +73,19 @@ These three things will bite you if you don't know them:
 
 3. **Session primary model priority is opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
 
+4. **Skill tokens are attributed by window, not measured.** A skill has no usage of its own. It injects SKILL.md into the main thread as an `isMeta` user record that starts with `Base directory for this skill:` (the record has `sourceToolUseID` when the model started the skill, and none when the user typed `/skill-name`). `skill_events` stores project-skill loads and real user prompts. `get_dashboard_data` gives a run the main-thread turns after the load, up to the session's next event, so no turn is counted twice. "Project skill" means the base dir is not under `~/.claude` or `~/.agents`. Transcripts scanned before `skill_events` existed are backfilled once, gated by `schema_meta.skill_backfill_done`.
+
+5. **Copilot chat files are change logs, and their token fields are not alike.** VS Code writes each Copilot chat as JSONL patches (`kind` 0 = snapshot, 1 = set at path `k`, 2 = append at `k`, cutting the array to `i` first). `scan_copilot` replays a changed file whole and replaces that chat's rows in `copilot_requests`. Per request, `completionTokens` is the total over all tool-call rounds, but `promptTokens` is one call's prompt (context size), not a sum. So never add Copilot prompt tokens to Claude input tokens or price them per token: `copilotCredits` is what Copilot bills. Copilot rows stay out of `turns`/`sessions`. `scan()` reads `COPILOT_DIRS` at call time; tests patch it to `[]`.
+
 ### Cost calculation
 
 Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). The dashboard filters session usage by day and model, then prices the matching usage through `sessionCost`.
 
-Cache writes come in two prices: the 5-minute lifetime at `cache_write` (1.25× input) and the 1-hour lifetime at 2× input. `turns.cache_creation_1h_tokens` holds the 1-hour share of `cache_creation_tokens`; every row the dashboard prices carries it as `cache_creation_1h`. In the dashboard, price rows through `rowCost(row)` / `sessionCost(session)`, never by passing token fields to `calcCost` by hand — that is how the 1-hour share was dropped at most call sites before v1.5.7.
+In the dashboard JS, never call `calcCost` on a session's token totals. Use `sessionCost(s)`, which sums `s.by_model` (per-model rows of the session, main thread and subagents apart, from `get_dashboard_data`). Use `rowCost(r)` for any row that holds tokens of one model. `tests/test_cost.py` runs these JS functions in Node and checks that session = main thread + subagents = daily total = CLI `calc_cost`.
+
+Cache writes have two rates. `turns.cache_creation_tokens` is the total and `turns.cache_creation_1h_tokens` is its 1-hour-TTL part (from `usage.cache_creation.ephemeral_1h_input_tokens`), priced at `CACHE_WRITE_1H_MULTIPLIER` (2x) times the input rate; the rest uses the `cache_write` (5-minute) rate. Every query that feeds a cost must select both columns. Turns scanned before the column existed are backfilled once from the transcripts on disk (`schema_meta.cache_1h_backfill_done`).
+
+Haiku 5.5 bills a turn whose prompt (input + cache read + cache creation tokens) is over 100K tokens at `LONG_PROMPT_MULTIPLIER` (5x) on every rate. A cost query therefore also selects `scanner.long_prompt_sums_sql()`: the token sums of the long-prompt turns only (`long_*` columns; `r.long` in the dashboard JSON). `row_cost` / `rowCost` add the surcharge. In the dashboard JS, price only rows that came from the server: a row merged in the browser has lost `r.long`, so merges add up `rowCost(r)` and keep the sum.
 
 Pricing is duplicated in two places that **must stay in sync**:
 - [cli.py](cli.py) `PRICING` dict (Python)
@@ -89,7 +97,7 @@ Pricing is duplicated in two places that **must stay in sync**:
 
 `http.server.BaseHTTPRequestHandler`-based, two endpoints:
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
-- `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
+- `POST /api/rescan` → incrementally scans new or changed transcripts without deleting the DB, the only store of history after transcripts are pruned. The startup scan and rescan requests share a lock; a request during a scan returns `{"busy": true}`. Passes `db_path`, `projects_dirs` and `copilot_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
 
 The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
 

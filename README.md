@@ -158,8 +158,13 @@ Costs are calculated using **Anthropic API pricing as of December 2026** ([platf
 | claude-sonnet-4-7 … 4-5 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $6.00/MTok | $0.30/MTok |
 | claude-haiku-5-5 (prompts up to 100K tokens) | $0.10/MTok | $0.50/MTok | $0.125/MTok | $0.20/MTok | $0.01/MTok |
 | claude-haiku-4-7 … 4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $2.00/MTok | $0.10/MTok |
+| claude-opus-4-1, claude-opus-4 | $15.00/MTok | $75.00/MTok | $18.75/MTok | $30.00/MTok | $1.50/MTok |
+| claude-sonnet-4 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $6.00/MTok | $0.30/MTok |
+| claude-3-5-haiku | $0.80/MTok | $4.00/MTok | $1.00/MTok | $1.60/MTok | $0.08/MTok |
 
-Claude Code writes most of its prompt cache with the 1-hour lifetime, which costs 2× the input price instead of 1.25×; the scanner reads that split from each response and prices the two kinds separately. Haiku 5.5 costs 5× more for a request whose prompt is over 100K tokens; the tool doesn't track prompt size per request, so it uses the lower price and long Haiku 5.5 prompts are underestimated.
+Haiku 5.5 rates are for prompts up to 100K tokens. A turn whose prompt (input + cache read + cache write tokens) is over 100K tokens is priced at 5x on every rate. Claude Code writes most of its prompt cache with the 1-hour lifetime, which costs 2x the input rate; turns whose transcript was pruned before the split was backfilled stay at the 5-minute rate.
+
+A session can use several models (subagents often run a cheaper one). Each model's tokens are priced at that model's rate, so a session's cost is the sum of its main thread and its subagents.
 
 > **Note:** These are API prices. If you use Claude Code via a Max or Pro subscription, your actual cost structure is different (subscription-based, not per-token).
 

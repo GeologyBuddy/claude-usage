@@ -76,7 +76,9 @@ const results = [];
 let stats, exports;
 renderStats = value => { stats = value; };
 renderDailyChart = renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+renderSkillChart = () => {};
 downloadCSV = (name, header, rows) => { exports[name] = rows; };
+syncProjects(rawData.all_projects);
 for (const [models, bounds] of [
   [["claude-opus-4-7"], {}],
   [["claude-sonnet-4-6"], {}],
@@ -136,7 +138,7 @@ scheduleAutoRefresh();
     def test_refresh_updates_model_choices_without_resetting_explicit_filter(self):
         actual = self.run_script(r"""
 let models = ['claude-opus-4-7'];
-global.fetch = async () => ({ json: async () => ({ all_models: models }) });
+global.fetch = async () => ({ json: async () => ({ all_models: models, sessions_all: [] }) });
 applyFilter = () => {};
 (async () => {
   await loadData();
@@ -153,6 +155,16 @@ applyFilter = () => {};
         self.assertEqual(actual, {"defaultSelection": ["claude-opus-4-7", "claude-sonnet-4-6"],
                                   "selection": [],
                                   "options": ["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"]})
+
+    def test_expanded_session_labels_all_date_details(self):
+        markup = self.run_script(r"""
+rawData = { skill_runs: [], top_dispatches: [] };
+console.log(JSON.stringify(renderSessionSkills({
+  session_id: 'session', by_model: [], input: 0, output: 0, cache_read: 0, cache_creation: 0
+})));
+""")
+        self.assertIn("Project skills (all dates)", markup)
+        self.assertIn("Subagents (all dates)", markup)
 
     def test_transcript_labels_round_trip_through_html_and_attributes(self):
         markup = self.run_script(r"""
@@ -190,7 +202,7 @@ console.log(JSON.stringify(['model-checkboxes', 'sessions-body', 'dispatches-bod
             self.assertEqual(attrs["input"]["value"], label)
         with self.subTest(surface="session title"):
             titles = [attrs["title"] for _, attrs in parsed[1].tags if "title" in attrs]
-            self.assertEqual(titles, [label])
+            self.assertEqual(titles, ["Show project skills used in this session", label])
             self.assertIn(label, parsed[1].content)
         with self.subTest(surface="dispatch tool count"):
             self.assertNotIn("notes", dict(parsed[2].tags))
@@ -249,6 +261,16 @@ class TestDashboardRequests(unittest.TestCase):
                                      "Origin": "http://usage.example.test:9898"}, server.server_port)
             thread.join(5)
             self.assertEqual(status, 200)
+
+    def test_rescan_only_includes_copilot_for_default_projects(self):
+        copilot_dirs = [self.work / "copilot"]
+        with mock.patch.object(scanner, "COPILOT_DIRS", copilot_dirs), \
+             mock.patch.object(scanner, "scan", return_value={}) as scan:
+            for projects_dirs, expected_copilot in ((None, copilot_dirs), ([self.projects], [])):
+                with self.subTest(projects_dirs=projects_dirs):
+                    self.server.projects_dirs = projects_dirs
+                    self.assertEqual(self.request("POST", "/api/rescan")[0], 200)
+                    self.assertEqual(scan.call_args.kwargs["copilot_dirs"], expected_copilot)
 
     def test_post_does_not_overlap_startup_or_another_post(self):
         for startup in (True, False):
