@@ -2,9 +2,12 @@
 dashboard.py - Local web dashboard served on localhost:8080.
 """
 
+import ipaddress
 import json
 import os
+import re
 import sqlite3
+import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
@@ -22,6 +25,7 @@ DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usag
 # the version (VS Code updates the extension itself, and a GitHub-release check
 # would misfire there because the Marketplace publish lags the GitHub release).
 SURFACE = "web"
+RESCAN_LOCK = threading.Lock()
 
 
 def _span_ms(start_ts, end_ts):
@@ -51,11 +55,10 @@ def get_dashboard_data(db_path=DB_PATH):
     if not db_path.exists():
         return {"error": "Database not found. Run: python cli.py scan"}
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     # The dashboard reads while a background scan may be committing (cmd_dashboard
     # serves first, scans in a background thread; /api/rescan scans in-process too).
     # Wait briefly for write locks instead of raising "database is locked".
-    conn.execute("PRAGMA busy_timeout = 5000")
     conn.row_factory = sqlite3.Row
     # Ensure the schema is current before querying. cmd_dashboard binds and serves
     # *before* its background scan runs init_db, so on the first load after an
@@ -65,6 +68,8 @@ def get_dashboard_data(db_path=DB_PATH):
     # init_db is idempotent (CREATE ... IF NOT EXISTS + additive column checks),
     # so this is a cheap no-op once migrated.
     init_db(conn)
+    # Keep the totals and session breakdown on the same database snapshot.
+    conn.execute("BEGIN")
 
     # ── All models (for filter UI) ────────────────────────────────────────────
     # GROUP BY uses the normalised expression too so NULL and '' don't end up
@@ -140,11 +145,36 @@ def get_dashboard_data(db_path=DB_PATH):
         SELECT
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
-            total_cache_read, total_cache_creation, model, turn_count,
-            git_branch, topic
+            total_cache_read, total_cache_creation, total_cache_creation_1h,
+            model, turn_count, git_branch, topic
         FROM sessions
         ORDER BY last_timestamp DESC
     """).fetchall()
+
+    # Use the same days and model ids as daily_by_model, so filtering sessions
+    # and pricing their turns preserves the totals in the overview.
+    breakdown_rows = conn.execute(f"""
+        SELECT
+            session_id,
+            substr(timestamp, 1, 10) as day,
+            COALESCE(NULLIF(model, ''), 'unknown') as model,
+            COALESCE(is_subagent, 0) as is_subagent,
+            SUM(input_tokens)          as input,
+            SUM(output_tokens)         as output,
+            SUM(cache_read_tokens)     as cache_read,
+            SUM(cache_creation_tokens) as cache_creation,
+            SUM(cache_creation_1h_tokens) as cache_creation_1h,
+            {long_prompt_sums_sql()},
+            COUNT(*) as turns
+        FROM turns
+        GROUP BY session_id, day, COALESCE(NULLIF(model, ''), 'unknown'), COALESCE(is_subagent, 0)
+    """).fetchall()
+
+    session_daily = {}
+    for r in breakdown_rows:
+        daily = {"day": r["day"], "model": r["model"], "is_subagent": r["is_subagent"], "turns": r["turns"],
+                 **_token_fields(r)}
+        session_daily.setdefault(r["session_id"], []).append(daily)
 
     sessions_all = []
     for r in session_rows:
@@ -170,6 +200,8 @@ def get_dashboard_data(db_path=DB_PATH):
             "output":        r["total_output_tokens"] or 0,
             "cache_read":    r["total_cache_read"] or 0,
             "cache_creation": r["total_cache_creation"] or 0,
+            "cache_creation_1h": r["total_cache_creation_1h"] or 0,
+            "by_day_model":  session_daily.get(r["session_id"], []),
         })
 
     # ── Per-model token rows of each session (main thread and subagents apart) ─
@@ -222,7 +254,7 @@ def get_dashboard_data(db_path=DB_PATH):
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
             SUM(t.cache_creation_tokens)             as cache_creation,
-            SUM(t.cache_creation_1h_tokens) as cache_creation_1h,
+            SUM(t.cache_creation_1h_tokens)          as cache_creation_1h,
             {LONG_SUMS},
             COUNT(DISTINCT t.agent_id)               as dispatches,
             COUNT(*)                                 as turns
@@ -257,7 +289,7 @@ def get_dashboard_data(db_path=DB_PATH):
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
             SUM(t.cache_creation_tokens)             as cache_creation,
-            SUM(t.cache_creation_1h_tokens) as cache_creation_1h,
+            SUM(t.cache_creation_1h_tokens)          as cache_creation_1h,
             {LONG_SUMS},
             COUNT(*)                                 as turns,
             a.dispatched_in_session                  as parent_session,
@@ -369,7 +401,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Claude Code Usage Dashboard</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
+        integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g"
+        crossorigin="anonymous"></script>
 <script>window.APP_CONFIG = __APP_CONFIG_JSON__;</script>
 <style>
   :root {
@@ -828,7 +862,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of October 2026. Only models containing <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of December 2026. Only models containing <em>fable</em>, <em>mythos</em>, <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -846,9 +880,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 // ── Helpers ────────────────────────────────────────────────────────────────
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = String(s);
-  return d.innerHTML;
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 // ── State ──────────────────────────────────────────────────────────────────
@@ -943,7 +976,7 @@ function tzDisplayName(tzMode) {
   }
 }
 
-// ── Pricing (Anthropic API, November 2026) ─────────────────────────────────
+// ── Pricing (Anthropic API, December 2026) ─────────────────────────────────
 // Keep in sync with cli.py PRICING. Keys are model-id prefixes; getPricing
 // picks the longest matching key. cache_write is the 5-minute rate.
 const PRICING = {
@@ -986,13 +1019,16 @@ function isBillable(model) {
 
 function getPricing(model) {
   if (!model) return null;
-  if (PRICING[model]) return PRICING[model];
-  // A key matches only up to a separator: "claude-fable-5-20260601" is Fable 5
-  // with a date suffix, not "claude-fable-5-2".
-  const prefix = Object.keys(PRICING)
-    .filter(k => model.startsWith(k) && !/[a-z0-9]/i.test(model[k.length]))
-    .sort((a, b) => b.length - a.length)[0];
-  if (prefix) return PRICING[prefix];
+  if (Object.prototype.hasOwnProperty.call(PRICING, model)) return PRICING[model];
+  // Longest key the id starts with, ending at a boundary: handles date-suffixed
+  // ids, keeps 'claude-sonnet-5-5-...' off the shorter 'claude-sonnet-5' key,
+  // and keeps 'claude-fable-5-20260601' (Fable 5 + date) off 'claude-fable-5-2'.
+  let best = null;
+  for (const key of Object.keys(PRICING)) {
+    if (!model.startsWith(key) || /[a-z0-9]/i.test(model.charAt(key.length))) continue;
+    if (!best || key.length > best.length) best = key;
+  }
+  if (best) return PRICING[best];
   const m = model.toLowerCase();
   if (m.includes('fable') || m.includes('mythos')) return PRICING['claude-fable-5'];
   if (m.includes('opus'))   return PRICING['claude-opus-4-8'];
@@ -1011,12 +1047,14 @@ function calcCost(model, inp, out, cacheRead, cacheCreation, cacheCreation1h = 0
   if (!isBillable(model)) return 0;
   const p = getPricing(model);
   if (!p) return 0;
+  const cc1h = Math.max(0, Math.min(cacheCreation1h, cacheCreation));
+  const cc5m = cacheCreation - cc1h;
   return (
-    inp       * p.input      / 1e6 +
-    out       * p.output     / 1e6 +
-    cacheRead * p.cache_read / 1e6 +
-    (cacheCreation - cacheCreation1h) * p.cache_write / 1e6 +
-    cacheCreation1h * p.input * CACHE_WRITE_1H_MULTIPLIER / 1e6
+    inp       * p.input       / 1e6 +
+    out       * p.output      / 1e6 +
+    cacheRead * p.cache_read  / 1e6 +
+    cc5m      * p.cache_write / 1e6 +
+    cc1h      * p.input * CACHE_WRITE_1H_MULTIPLIER / 1e6
   );
 }
 
@@ -1036,6 +1074,16 @@ function rowCost(r) {
 // models (subagents), so never price its token totals at its primary model.
 function sessionCost(s) {
   return (s.by_model || []).reduce((sum, r) => sum + rowCost(r), 0);
+}
+
+// A session can be billable even when its primary model isn't (e.g. a
+// non-billable main model that dispatched a billable sub-agent), so this
+// checks the whole breakdown rather than just s.model.
+function sessionIsBillable(s) {
+  if (s.by_model && s.by_model.length) {
+    return s.by_model.some(m => isBillable(m.model));
+  }
+  return isBillable(s.model);
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────
@@ -1094,7 +1142,9 @@ const AGENT_TYPE_COLORS = {
   'auto-compact':      '#A88B6A',
   'unknown':           '#4F4F50',
 };
-function colorForAgentType(t) { return AGENT_TYPE_COLORS[t] || '#7FA98C'; }
+function colorForAgentType(t) {
+  return Object.prototype.hasOwnProperty.call(AGENT_TYPE_COLORS, t) ? AGENT_TYPE_COLORS[t] : '#7FA98C';
+}
 function fmtDuration(ms) {
   if (!ms || ms < 0) return '—';
   const s = Math.round(ms / 1000);
@@ -1240,7 +1290,9 @@ function shortModelName(m) {
   else if (ml.includes('sonnet')) family = 'Sonnet';
   else if (ml.includes('haiku'))  family = 'Haiku';
   if (family) {
-    const two = m.match(/(\d+)[._-](\d+)/);
+    // Minor version is 1-2 digits, so a date suffix ("claude-sonnet-4-20250514")
+    // isn't read as one.
+    const two = m.match(/(\d+)[._-](\d{1,2})(?!\d)/);
     if (two) return family + ' ' + two[1] + '.' + two[2];
     const one = m.match(/(\d+)/);
     return one ? family + ' ' + one[1] : family;
@@ -1252,7 +1304,7 @@ function shortModelName(m) {
 
 function readURLModels(allModels) {
   const param = new URLSearchParams(window.location.search).get('models');
-  if (!param) {
+  if (param === null) {
     const billable = allModels.filter(m => isBillable(m));
     // Fallback: if the user only has non-billable / unknown models (e.g. all
     // local-LLM runs), default to all models so the dashboard isn't blank.
@@ -1511,13 +1563,12 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range
-  const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && projectOk(r.project) && (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  const inRangeAndModel = r =>
+    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end);
+  const filteredDaily = rawData.daily_by_model.filter(r => inRangeAndModel(r) && projectOk(r.project));
 
   // Daily chart: aggregate by day
-  const dailyMap = {};
+  const dailyMap = Object.create(null);
   for (const r of filteredDaily) {
     if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
     const d = dailyMap[r.day];
@@ -1530,32 +1581,38 @@ function applyFilter() {
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
   // By model: aggregate tokens + turns from daily data
-  const modelMap = {};
+  const modelMap = Object.create(null);
   for (const r of filteredDaily) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0, turns: 0, sessions: 0 };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, cost: 0, turns: 0, sessions: 0 };
     const m = modelMap[r.model];
     m.input          += r.input;
     m.output         += r.output;
     m.cache_read     += r.cache_read;
     m.cache_creation += r.cache_creation;
     m.cost           += rowCost(r);
+    m.cache_creation_1h += r.cache_creation_1h || 0;
     m.turns          += r.turns;
   }
 
-  // Filter sessions by model + date range
-  const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && projectOk(s.project) && (!start || s.last_date >= start) && (!end || s.last_date <= end)
-  );
-
-  // Add session counts into modelMap
-  for (const s of filteredSessions) {
-    if (modelMap[s.model]) modelMap[s.model].sessions++;
+  const filteredSessions = [];
+  for (const session of rawData.sessions_all) {
+    if (!projectOk(session.project)) continue;
+    const usage = session.by_day_model.filter(inRangeAndModel);
+    if (!usage.length) continue;
+    const models = new Set(usage.map(r => r.model));
+    const row = { ...session, by_model: usage };
+    if (!models.has(row.model)) row.model = sortedModels(models)[0];
+    for (const field of ['input', 'output', 'cache_read', 'cache_creation', 'cache_creation_1h', 'turns']) {
+      row[field] = usage.reduce((sum, r) => sum + r[field], 0);
+    }
+    for (const model of models) modelMap[model].sessions++;
+    filteredSessions.push(row);
   }
 
   const byModel = Object.values(modelMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
   // By project: aggregate from filtered sessions
-  const projMap = {};
+  const projMap = Object.create(null);
   for (const s of filteredSessions) {
     if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
     const p = projMap[s.project];
@@ -1570,9 +1627,9 @@ function applyFilter() {
   const byProject = Object.values(projMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
   // By project+branch: aggregate from filtered sessions
-  const projBranchMap = {};
+  const projBranchMap = Object.create(null);
   for (const s of filteredSessions) {
-    const key = s.project + '\x00' + (s.branch || '');
+    const key = JSON.stringify([s.project, s.branch]);
     if (!projBranchMap[key]) projBranchMap[key] = { project: s.project, branch: s.branch || '', input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
     const pb = projBranchMap[key];
     pb.input          += s.input;
@@ -1606,7 +1663,7 @@ function applyFilter() {
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Subagent breakdown by type (filtered by range + selected models)
-  const subagentTypeMap = {};
+  const subagentTypeMap = Object.create(null);
   for (const r of (rawData.subagent_by_type || [])) {
     if (!selectedModels.has(r.model) || !projectOk(r.project)) continue;
     if (start && r.day < start) continue;
@@ -1671,7 +1728,7 @@ function renderStats(t) {
     { label: 'Subagent Tokens', value: fmt(t.subagent_tokens || 0), sub: 'included in totals' },
     { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
     { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
-    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, October 2026', color: C.green },
+    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, Dec 2026', color: C.green },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -1783,7 +1840,7 @@ function renderHourlyChart(agg) {
         },
       },
       scales: {
-        x: { ticks: { color: C.axis, maxRotation: 0, autoSkip: false, font: { size: 10 } }, grid: { color: C.border } },
+        x: { ticks: { color: C.axis, minRotation: 0, maxRotation: 90, autoSkip: false, font: { size: 10 } }, grid: { color: C.border } },
         y:  { position: 'left',  beginAtZero: true, ticks: { color: C.axis, callback: v => v.toFixed(1) },     grid: { color: C.border }, title: { display: true, text: 'Avg turns / hour',         color: C.axis, font: { size: 11 } } },
         y1: { position: 'right', beginAtZero: true, ticks: { color: C.axis, callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Avg output tokens / hour', color: C.axis, font: { size: 11 } } },
       }
@@ -2034,8 +2091,8 @@ function renderSessionSkills(s) {
   const dispatches = (rawData.top_dispatches || []).filter(d =>
     d.session_id === sessionId && selectedModels.has(d.model));
   return detailTable('Main session', MAIN_HEADERS, [mainSessionRowHtml(s)], '')
-       + detailTable('Project skills', SKILL_HEADERS, bySkill.map(skillRowHtml), 'No project skills ran in this session.')
-       + detailTable('Subagents', DISPATCH_HEADERS, dispatches.map(dispatchRowHtml), 'No subagents ran in this session.');
+       + detailTable('Project skills (all dates)', SKILL_HEADERS, bySkill.map(skillRowHtml), 'No project skills ran in this session.')
+       + detailTable('Subagents (all dates)', DISPATCH_HEADERS, dispatches.map(dispatchRowHtml), 'No subagents ran in this session.');
 }
 
 const MAIN_HEADERS = ['Share', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Tokens', 'Est. Cost'];
@@ -2045,10 +2102,12 @@ const MAIN_HEADERS = ['Share', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache 
 // are priced at that model's own rate, as the session row is.
 function mainSessionRowHtml(s) {
   const main = { turns: 0, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
+  let billable = false;
   for (const r of (s.by_model || [])) {
     if (r.is_subagent) continue;
     for (const k of ['turns', 'input', 'output', 'cache_read', 'cache_creation']) main[k] += r[k];
     main.cost += rowCost(r);
+    billable ||= isBillable(r.model);
   }
   const total = o => o.input + o.output + o.cache_read + o.cache_creation;
   const all = total(s), tokens = total(main);
@@ -2061,7 +2120,7 @@ function mainSessionRowHtml(s) {
       <td class="num">${fmt(main.cache_read)}</td>
       <td class="num">${fmt(main.cache_creation)}</td>
       <td class="num"><strong>${fmt(tokens)}</strong></td>
-      ${isBillable(s.model) ? `<td class="cost">${fmtCost(main.cost)}</td>` : '<td class="cost-na">n/a</td>'}
+      ${billable ? `<td class="cost">${fmtCost(main.cost)}</td>` : '<td class="cost-na">n/a</td>'}
     </tr>`;
 }
 
@@ -2254,7 +2313,7 @@ function dispatchRowHtml(d) {
       <td class="muted">${esc(d.start || '—')}</td>
       <td><span class="model-tag">${esc(d.model)}</span></td>
       <td class="num">${d.turns}</td>
-      <td class="num">${d.tool_uses != null ? d.tool_uses : '—'}</td>
+      <td class="num">${esc(d.tool_uses ?? '—')}</td>
       <td class="muted">${fmtDuration(d.duration_ms)}</td>
       <td class="num">${fmt(d.input)}</td>
       <td class="num">${fmt(d.output)}</td>
@@ -2316,7 +2375,7 @@ function renderSessionsTable(sessions) {
   if (!shown.some(s => s.session_id === openSession)) openSession = null;
   document.getElementById('sessions-body').innerHTML = shown.map(s => {
     const cost = sessionCost(s);
-    const costCell = isBillable(s.model)
+    const costCell = sessionIsBillable(s)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     const titleCell = s.topic
@@ -2586,7 +2645,9 @@ async function triggerRescan() {
   try {
     const resp = await fetch('/api/rescan', { method: 'POST' });
     const d = await resp.json();
-    btn.textContent = '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
+    btn.textContent = d.busy
+      ? '\u21bb Rescan (already scanning)'
+      : '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
     await loadData();
   } catch(e) {
     btn.textContent = '\u21bb Rescan (error)';
@@ -2618,20 +2679,18 @@ async function loadData() {
     syncProjects(d.all_projects || []);
 
     if (isFirstLoad) {
-      // Restore range from URL into the dropdown
-      selectedRange = readURLRange();
-      const rangeSel = document.getElementById('range-select');
-      if (rangeSel) rangeSel.value = selectedRange;
       // Mark default TZ button active
       document.querySelectorAll('.tz-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.tz === hourlyTZ)
       );
-      // Build model filter (reads URL for model selection too)
-      buildFilterUI(d.all_models);
       updateSortIcons();
       updateModelSortIcons();
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
+    }
+    if (isFirstLoad || d.all_models.length !== allModelsList.length ||
+        d.all_models.some(model => !allModelsList.includes(model))) {
+      buildFilterUI(d.all_models);
     }
 
     applyFilter();
@@ -2641,10 +2700,25 @@ async function loadData() {
 }
 
 let autoRefreshTimer = null;
+let autoRescanInFlight = false;
+async function autoRefreshTick() {
+  if (!autoRescanInFlight) {
+    autoRescanInFlight = true;
+    try {
+      await fetch('/api/rescan', { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      autoRescanInFlight = false;
+    }
+  }
+  await loadData();
+}
+
 function scheduleAutoRefresh() {
   if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
   if (rangeIncludesToday(selectedRange)) {
-    autoRefreshTimer = setInterval(loadData, 30000);
+    autoRefreshTimer = setInterval(autoRefreshTick, 30000);
   }
 }
 
@@ -2871,6 +2945,8 @@ sessionsBody.addEventListener('keydown', toggleSession);
 const copilotChatsBody = document.getElementById('copilot-chats-body');
 copilotChatsBody.addEventListener('click', toggleCopilotChat);
 copilotChatsBody.addEventListener('keydown', toggleCopilotChat);
+selectedRange = readURLRange();
+document.getElementById('range-select').value = selectedRange;
 loadData();
 scheduleAutoRefresh();
 </script>
@@ -2900,11 +2976,49 @@ def find_icon_file():
     return None
 
 
+def browser_url(host, port):
+    if host in ("localhost", "", "0.0.0.0"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
+def is_loopback(host):
+    if host.lower() in ("localhost", "localhost."):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def allow_request(self, check_origin=False):
+        if not is_loopback(self.server.server_address[0]):
+            return True
+
+        hosts = self.headers.get_all("Host", [])
+        authority = re.fullmatch(r"(\[[0-9a-f:.]+\]|[a-z0-9.]+)(?::([0-9]{1,5}))?",
+                                 hosts[0].lower()) if len(hosts) == 1 else None
+        if not authority or not is_loopback(authority[1].strip("[]")):
+            self.send_error(403, "Loopback Host required")
+            return False
+
+        if check_origin:
+            origins = self.headers.get_all("Origin", [])
+            port = int(authority[2]) if authority[2] else 80
+            same_origin = "http://" + authority[1] + (f":{port}" if port != 80 else "")
+            cross_site = self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+            if (origins and origins != [same_origin]) or (not origins and cross_site):
+                self.send_error(403, "Same-origin rescan required")
+                return False
+        return True
+
     def do_GET(self):
+        if not self.allow_request():
+            return
         # self.path includes the query string, but every URL the UI emits has
         # one (e.g. "/?range=all"); compare the bare path so bookmarkable
         # URLs don't fall through to 404.
@@ -2956,22 +3070,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if not self.allow_request(check_origin=path == "/api/rescan"):
+            return
         if path == "/api/rescan":
-            # Incremental scan: ingest new/changed JSONL without touching
-            # existing rows. The DB is append-only and the only durable store
-            # of history once Claude Code prunes old transcripts, so we must
-            # never delete it here — scan() dedupes via the message_id index.
-            # Pass DB_PATH / DEFAULT_PROJECTS_DIRS explicitly so tests that
-            # patch the module globals are honored (scan's defaults are
-            # frozen at def time and would otherwise target the real paths).
             import scanner
-            db_path = DB_PATH
-            result = scanner.scan(
-                db_path=db_path,
-                projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
-                copilot_dirs=scanner.COPILOT_DIRS,
-                verbose=False,
-            )
+            if not RESCAN_LOCK.acquire(blocking=False):
+                result = {"busy": True}
+            else:
+                try:
+                    projects_dirs = getattr(self.server, "projects_dirs", None)
+                    result = scanner.scan(
+                        db_path=DB_PATH,
+                        projects_dirs=projects_dirs or scanner.DEFAULT_PROJECTS_DIRS,
+                        copilot_dirs=[] if projects_dirs is not None else scanner.COPILOT_DIRS,
+                        verbose=False,
+                    )
+                finally:
+                    RESCAN_LOCK.release()
             body = json.dumps(result).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2983,19 +3098,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def serve(host=None, port=None, surface=None):
+def serve(host=None, port=None, surface=None, projects_dirs=None, on_ready=None):
     global SURFACE
     if surface:
         SURFACE = surface
     host = host or os.environ.get("HOST", "localhost")
     port = port or int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"Dashboard running at http://{host}:{port}")
-    print("Press Ctrl+C to stop.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    with ThreadingHTTPServer((host, port), DashboardHandler) as server:
+        server.projects_dirs = projects_dirs
+        url = browser_url(*server.server_address)
+        print(f"Dashboard running at {url}")
+        print("Press Ctrl+C to stop.")
+        if on_ready:
+            on_ready(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
 
 
 if __name__ == "__main__":

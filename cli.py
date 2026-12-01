@@ -19,7 +19,7 @@ from scanner import VERSION, long_prompt_sums_sql
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
 # Anthropic API list prices, $/MTok (platform.claude.com/docs/en/about-claude/pricing,
-# November 2026). cache_write is the 5-minute rate; see CACHE_WRITE_1H_MULTIPLIER.
+# checked 2026-12-01). cache_write is the 5-minute rate; see CACHE_WRITE_1H_MULTIPLIER.
 # Keys are model-id prefixes; get_pricing picks the longest matching key, so
 # order does not matter.
 PRICING = {
@@ -27,31 +27,32 @@ PRICING = {
     "claude-mythos-5-2": {"input":  8.00, "output": 40.00, "cache_read": 0.20, "cache_write": 10.00},
     "claude-fable-5-1":  {"input": 10.00, "output": 50.00, "cache_read": 0.25, "cache_write": 12.50},
     "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cache_read": 0.25, "cache_write": 12.50},
-    "claude-opus-5-5":   {"input":  4.00, "output": 20.00, "cache_read": 0.20, "cache_write":  5.00},
-    "claude-opus-5":     {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
     "claude-opus-4-1":   {"input": 15.00, "output": 75.00, "cache_read": 1.50, "cache_write": 18.75},
     "claude-opus-4":     {"input": 15.00, "output": 75.00, "cache_read": 1.50, "cache_write": 18.75},
-    "claude-sonnet-5-5": {"input":  2.00, "output": 10.00, "cache_read": 0.10, "cache_write":  2.50},
-    "claude-sonnet-5":   {"input":  2.00, "output": 10.00, "cache_read": 0.20, "cache_write":  2.50},
     "claude-sonnet-4":   {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
     "claude-3-5-haiku":  {"input":  0.80, "output":  4.00, "cache_read": 0.08, "cache_write":  1.00},
-    # Haiku 5.5 is tiered by prompt size: these are the <=100K-token rates.
-    # Turns with a longer prompt cost LONG_PROMPT_MULTIPLIER times (see row_cost).
-    "claude-haiku-5-5":  {"input":  0.10, "output":  0.50, "cache_read": 0.01, "cache_write":  0.125},
     # Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
     # (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
     "claude-fable-5":    {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
     "claude-mythos-5":   {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
-    "claude-opus-4-8":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-7":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-6":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-5":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-sonnet-4-7": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-haiku-4-7":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
-    "claude-haiku-4-6":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
-    "claude-haiku-4-5":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
+    "claude-opus-5-5":   {"input":  4.00, "output": 20.00, "cache_read": 0.20, "cache_write":  5.00},
+    "claude-opus-5":     {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-8":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-7":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-6":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-5":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-sonnet-5-5": {"input":  2.00, "output": 10.00, "cache_read": 0.10, "cache_write":  2.50},
+    # Sonnet 5's launch price became its standard price (the $3/$15 step-up was cancelled).
+    "claude-sonnet-5":   {"input":  2.00, "output": 10.00, "cache_read": 0.20, "cache_write":  2.50},
+    "claude-sonnet-4-7": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    "claude-sonnet-4-6": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    "claude-sonnet-4-5": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    # Haiku 5.5 is tiered by prompt size: these are the <=100K-token rates.
+    # Turns with a longer prompt cost LONG_PROMPT_MULTIPLIER times (see row_cost).
+    "claude-haiku-5-5":  {"input":  0.10, "output":  0.50, "cache_read": 0.01, "cache_write":  0.125},
+    "claude-haiku-4-7":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
+    "claude-haiku-4-6":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
+    "claude-haiku-4-5":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
 }
 
 def get_pricing(model):
@@ -59,10 +60,11 @@ def get_pricing(model):
         return None
     if model in PRICING:
         return PRICING[model]
-    # A key matches only up to a separator: "claude-fable-5-20260601" is Fable 5
-    # with a date suffix, not "claude-fable-5-2".
+    # Longest key the id starts with, ending at a boundary: handles date-suffixed
+    # ids, keeps "claude-sonnet-5-5-..." off the shorter "claude-sonnet-5" key,
+    # and keeps "claude-fable-5-20260601" (Fable 5 + date) off "claude-fable-5-2".
     prefixes = [key for key in PRICING
-                if model.startswith(key) and not model[len(key)].isalnum()]
+                if model.startswith(key) and not model[len(key):len(key) + 1].isalnum()]
     if prefixes:
         return PRICING[max(prefixes, key=len)]
     # Substring fallback: match model family by keyword
@@ -77,21 +79,30 @@ def get_pricing(model):
         return PRICING["claude-haiku-4-5"]
     return None
 
-# A 1-hour cache write costs 2x the input rate (a 5-minute write: 1.25x, the
-# cache_write column). Keep in sync with dashboard.py CACHE_WRITE_1H_MULTIPLIER.
+# Anthropic bills cache writes at 1.25x base input for the 5-minute TTL and 2x
+# for the 1-hour TTL. Keep in sync with dashboard.py CACHE_WRITE_1H_MULTIPLIER.
 CACHE_WRITE_1H_MULTIPLIER = 2.0
 
+
 def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0):
-    """Cost in USD. cache_creation is the total; cache_creation_1h is the
-    part of it written with the 1-hour TTL."""
+    """Cost in USD.
+
+    ``cache_creation`` is the total cache-creation tokens and
+    ``cache_creation_1h`` the portion written with a 1-hour TTL, so the
+    5-minute portion is the difference. Callers that omit
+    ``cache_creation_1h`` bill the whole bucket at the 5-minute rate, which
+    preserves the previous behaviour for rows recorded before the split.
+    """
     p = get_pricing(model)
     if not p:
         return 0.0
+    cache_creation_1h = max(0, min(cache_creation_1h, cache_creation))
+    cache_creation_5m = cache_creation - cache_creation_1h
     return (
-        inp        * p["input"]      / 1_000_000 +
-        out        * p["output"]     / 1_000_000 +
-        cache_read * p["cache_read"] / 1_000_000 +
-        (cache_creation - cache_creation_1h) * p["cache_write"] / 1_000_000 +
+        inp               * p["input"]       / 1_000_000 +
+        out               * p["output"]      / 1_000_000 +
+        cache_read        * p["cache_read"]  / 1_000_000 +
+        cache_creation_5m * p["cache_write"] / 1_000_000 +
         cache_creation_1h * p["input"] * CACHE_WRITE_1H_MULTIPLIER / 1_000_000
     )
 
@@ -336,6 +347,7 @@ def cmd_stats():
             SUM(output_tokens)            as out,
             SUM(cache_read_tokens)        as cr,
             SUM(cache_creation_tokens)    as cc,
+            SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                      as turns
         FROM turns
     """).fetchone()
@@ -449,15 +461,15 @@ def cmd_stats():
 
 def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, surface=None):
     import threading
-    import time
 
-    from dashboard import serve
+    from dashboard import RESCAN_LOCK, serve
 
     host = host or os.environ.get("HOST", "localhost")
     port = int(port or os.environ.get("PORT", "8080"))
 
-    # Bind and serve the port *first*, then scan in the background. A cold scan
-    # over a large ~/.claude/projects backlog can take well over a minute, and
+    # Keep the startup scan in a background thread so the server can bind and
+    # serve without waiting for a large ~/.claude/projects backlog, which can
+    # take well over a minute. This matters because
     # the VS Code extension kills the process if it doesn't answer /api/data
     # within ~10s (see vscode-extension/src/server-manager.ts). Serving up front
     # means the port is live immediately; the dashboard shows whatever's already
@@ -469,24 +481,24 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
     scan = cmd_scan
 
     def background_scan():
-        print("Scanning in the background...")
-        scan(projects_dir=projects_dir)
-        print("Background scan complete.")
+        with RESCAN_LOCK:
+            print("Scanning in the background...")
+            scan(projects_dir=projects_dir)
+            print("Background scan complete.")
 
     threading.Thread(target=background_scan, daemon=True).start()
 
     # Open a browser for users running this as a script (see README). The VS Code
     # extension passes --no-browser since it embeds the dashboard in a webview.
+    on_ready = None
     if not no_browser:
         import webbrowser
 
-        def open_browser():
-            time.sleep(1.0)
-            webbrowser.open(f"http://{host}:{port}")
+        def on_ready(url):
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
-        threading.Thread(target=open_browser, daemon=True).start()
-
-    serve(host=host, port=port, surface=surface)
+    serve(host=host, port=port, surface=surface,
+          projects_dirs=[projects_dir] if projects_dir else None, on_ready=on_ready)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

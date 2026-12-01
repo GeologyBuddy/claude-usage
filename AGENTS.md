@@ -4,13 +4,18 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 > **Naming note.** This project *analyzes* Claude Code's local usage logs, so "Claude Code" below always refers to that product (the source of the JSONL data) — not to the agent reading this file. The agent working on the codebase is referred to as "the coding agent" or just "you".
 
+## How changes are made (maintainer's choices)
+
+- **Backlog work fixes only what is clearly wrong.** No new capabilities and no opinionated add-ons on top of a fix. A feature or a design change waits for the maintainer (Paweł, 2026-12-01: "Only errors. I don't need any new capabilities. Only what's clearly wrong without opinionated add-ons").
+- **Codex builds and reviews, as the installed product-engineering skills say**: `agent-teams:delegation` for the build brief, and `ai-shipping:independent-review` for the review loop and its Triage. Nothing in this repo overrides them, `.claude/commands/triage.md` included: where it describes its own build or review steps, the skills win (Paweł, 2026-12-01: "Changes and reviews should be made by Codex, according to those skills. Your repo shouldn't override that behavior").
+
 ## Project shape
 
 Three Python files, stdlib only, no `pip install` step. Python 3.8+.
 
 - [scanner.py](scanner.py) — parses Claude Code JSONL transcripts into a SQLite DB at `~/.claude/usage.db`.
 - [cli.py](cli.py) — terminal commands (`scan` / `today` / `week` / `stats` / `dashboard`).
-- [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA on `localhost:8080`.
+- [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA at `http://127.0.0.1:8080` by default.
 
 Use `python` on Windows, `python3` on macOS/Linux. Both work the same.
 
@@ -21,7 +26,7 @@ python cli.py scan                  # incremental scan (fast on re-run)
 python cli.py today                 # today's usage by model
 python cli.py week                  # last 7 days, per-day + by-model
 python cli.py stats                 # all-time stats
-python cli.py dashboard                          # scan + open http://localhost:8080
+python cli.py dashboard                          # scan + open http://127.0.0.1:8080
 python cli.py dashboard --host 0.0.0.0 --port 9000
 python cli.py scan --projects-dir PATH           # scan a custom transcripts dir
 # or via env vars:
@@ -54,9 +59,9 @@ By default the scanner walks both `~/.claude/projects/` and the Xcode coding-ass
 
 - **`turns`** — one row per assistant API response. The source of truth for tokens and per-model attribution.
 - **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
-- **`processed_files`** — incremental-scan tracking: `(path, mtime, lines)`. A file is skipped if its mtime matches; if it grew, only lines past the stored `lines` count are processed.
+- **`processed_files`** — incremental-scan tracking `(path, mtime, lines, size)`. Matching metadata skips the file. The cursor counts newline-terminated lines and a final line that parses as a complete JSON object. Reading stops after an unterminated line. File size detects appends even when the mtime stays the same.
 
-A conditional unique index on `turns.message_id` (where non-empty) lets `INSERT OR IGNORE` cheaply dedupe replays across rescans.
+A conditional unique index on `turns.message_id` (where non-empty) lets `insert_turns` dedupe replays across rescans with `INSERT ... ON CONFLICT(message_id) DO UPDATE ... WHERE excluded.output_tokens > turns.output_tokens`: a replay is ignored, but a later record of a message first stored mid-stream replaces its partial counts. A query that should use that partial index must repeat its `WHERE` (`message_id IS NOT NULL AND message_id != ''`), or SQLite scans the table.
 
 ### Non-obvious invariants
 
@@ -64,7 +69,7 @@ These five things will bite you if you don't know them:
 
 1. **Streaming dedupe by `message.id`.** Claude Code writes multiple JSONL records per API response — only the *last* one for a given `message.id` has the final usage tallies. `parse_jsonl_file` keeps the last record per `message_id` in a dict; earlier records are discarded. Don't sum across records of the same `message_id`.
 
-2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` uses `INSERT OR IGNORE` against the `message_id` unique index — so if a turn is a duplicate, session totals would drift. The final `UPDATE sessions ... (SELECT SUM ... FROM turns)` block reconciles this. Preserve it if you refactor scan logic.
+2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` skips or replaces a turn whose `message_id` is already stored — so session totals would drift. `_recompute_session_totals` (the `UPDATE sessions ... (SELECT SUM ... FROM turns)` block) reconciles this. Preserve it if you refactor scan logic.
 
 3. **Session primary model priority is opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
 
@@ -74,7 +79,7 @@ These five things will bite you if you don't know them:
 
 ### Cost calculation
 
-Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). Aggregating tokens first and applying a single price is wrong for sessions that span multiple models.
+Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). The dashboard filters session usage by day and model, then prices the matching usage through `sessionCost`.
 
 In the dashboard JS, never call `calcCost` on a session's token totals. Use `sessionCost(s)`, which sums `s.by_model` (per-model rows of the session, main thread and subagents apart, from `get_dashboard_data`). Use `rowCost(r)` for any row that holds tokens of one model. `tests/test_cost.py` runs these JS functions in Node and checks that session = main thread + subagents = daily total = CLI `calc_cost`.
 
@@ -86,15 +91,17 @@ Pricing is duplicated in two places that **must stay in sync**:
 - [cli.py](cli.py) `PRICING` dict (Python)
 - [dashboard.py](dashboard.py) `PRICING` const inside `HTML_TEMPLATE` (JavaScript)
 
-`get_pricing` / `getPricing` resolve in three tiers: exact match → longest `startswith` key that ends at a separator (handles date-suffixed model IDs like `claude-opus-4-7-20260215`, and keeps `claude-fable-5-20260601` away from the `claude-fable-5-2` key) → substring fallback on `opus` / `sonnet` / `haiku`. Models that don't match any tier return `None` and are billed at $0 (shown as `n/a`) — this is intentional so local/3rd-party models (gemma, glm, etc.) aren't charged at Sonnet rates.
+`get_pricing` / `getPricing` resolve in three tiers: exact match → the **longest** key the id starts with, where the key ends at a separator (handles date-suffixed IDs like `claude-opus-4-7-20260215`, and keeps `claude-fable-5-20260601` off `claude-fable-5-2`) → substring fallback on `fable` / `mythos` / `opus` / `sonnet` / `haiku`. Table order doesn't matter. `tests/test_dashboard.py` runs the dashboard's own `getPricing` in node against `get_pricing`, and compares all four prices of both tables. Models that don't match any tier return `None` and are billed at $0 (shown as `n/a`) — this is intentional so local/3rd-party models (gemma, glm, etc.) aren't charged at Sonnet rates.
 
 ### Dashboard server
 
 `http.server.BaseHTTPRequestHandler`-based, two endpoints:
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
-- `POST /api/rescan` → runs an incremental scan and never deletes the DB (it is the only store of history after transcripts are pruned; see the #138 regression test). Passes `db_path`, `projects_dirs` and `copilot_dirs` explicitly so tests that monkey-patch the module globals work — scan's default arg values are frozen at def time, so don't switch to bare defaults.
+- `POST /api/rescan` → incrementally scans new or changed transcripts without deleting the DB, the only store of history after transcripts are pruned. The startup scan and rescan requests share a lock; a request during a scan returns `{"busy": true}`. Passes `db_path`, `projects_dirs` and `copilot_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
 
-The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from CDN.
+The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
+
+The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.
 
 Client-side UI state (collapsed sections, the 24h update-check cache) is kept in **`localStorage`**, which is keyed by the page's origin. In the VS Code extension the dashboard is embedded as an **iframe at `http://127.0.0.1:<port>/`**, so that state only survives a window reload if the port is stable. The extension therefore remembers the last port in `workspaceState` and reuses it when it's still free (`resolveStablePort` in [vscode-extension/src/port-allocator.ts](vscode-extension/src/port-allocator.ts)) — don't revert that to a fresh `pickFreePort` every launch, or the panel silently loses its state each reload.
 
@@ -112,21 +119,38 @@ When merging community PRs, **preserve the original author's commit so they get 
 - For a partial merge — when only one hunk of a PR is wanted — use `git cherry-pick <commit-sha>` against the specific upstream commit so authorship is preserved. If the diff isn't a clean single commit, fall back to applying the hunk manually + adding a `Co-Authored-By: Name <email>` trailer.
 - Improvements that the bot/maintainer makes _on top_ of a contributor's work go in **separate follow-up commits**, not amendments to the contributor's commit.
 - When closing duplicate PRs (multiple authors fixed the same bug independently), thank each one and explain that landing the earliest version isn't a quality judgment.
+- **After a PR merges (or you close it), post a short comment on it.** Thank the author, note the release it shipped in, and mention any follow-up changes you layered on top of their commit. A `git merge --no-ff` of the exact PR head commit makes GitHub auto-close the PR as *merged* (so the author keeps contributor credit) — but it doesn't notify or thank them, so the comment closes the loop.
 
 This applies to all agents working on this repo, not just Claude Code.
+
+### Signing GitHub comments
+
+Every GitHub issue/PR comment posted on the maintainer's behalf ends with a signature on its own final line, in italics. Pick by whether Paweł actually reviewed the comment text before it went out:
+
+- He reviewed it → `_Written with an agent, reviewed by Paweł_`
+- The agent posted it without his review → `_Written by Pawel's agent_`
+
+Only claim review when it actually happened. (Convention shared with the sibling `grok-build-vscode` repo.)
 
 ## Versioning and releases
 
 [SemVer](https://semver.org/). **`CHANGELOG.md` is the canonical version reference**; tags are a projection of it, created automatically.
 
 The release flow:
-1. While work accumulates on `DEV`, the `## vX.Y.Z — TBD` heading at the top of `CHANGELOG.md` collects bullets. (For automated triage runs, see the routine note below.)
+1. While work accumulates on `DEV`, the `## vX.Y.Z — TBD` heading at the top of `CHANGELOG.md` collects bullets.
 2. When the maintainer is ready to release, they finalize the heading (`TBD` → today's date), **bump both `scanner.VERSION` and `vscode-extension/package.json`'s `version` to match the CHANGELOG version** (all three ship in lockstep — the extension bundles the Python sources, and `scanner.VERSION` is the runtime version reported by `cli.py --version` and the dashboard footer since the CHANGELOG isn't bundled into the `.vsix`), **run [`scripts/bump-formula.sh`](scripts/bump-formula.sh) on `DEV` to repoint the Homebrew formula at the previous release's tag tarball** (see "Homebrew formula and self-referential SHA" below — this is a plain `DEV` commit that reaches brew users via this same merge, so it never touches `main` directly), merge `DEV → main` with `merge --no-ff` (so the release boundary is visible in `git log main`), and push `main`. A parity test (`tests/test_version.py`) fails the suite if the three drift, so in practice they're bumped together on `DEV` when the version heading is written.
 3. [`.github/workflows/tag-on-merge.yml`](.github/workflows/tag-on-merge.yml) fires on the push, sees the new `## vX.Y.Z` heading in the CHANGELOG diff, and:
    - creates a lightweight tag at the merge commit (**no `git tag` step for the maintainer**), then
    - builds the VS Code extension `.vsix` and publishes a **GitHub Release** for that tag — the matching CHANGELOG section as the release notes, the built `.vsix` attached as a release asset.
 
-So every release is both a tag *and* a GitHub Release with the installable `.vsix` downloadable from it. This mirrors the manual procedure in the sibling `grok-build-vscode` repo (`scripts/release.*`: tag + `gh release create` with the `.vsix` attached), adapted to this repo's CHANGELOG-driven, merge-to-`main` model — so it's automated rather than a local script. Marketplace publish (`vsce publish`) stays separate and explicit, exactly as there.
+So every release is both a tag *and* a GitHub Release with the installable `.vsix` downloadable from it. This mirrors the manual procedure in the sibling `grok-build-vscode` repo (`scripts/release.*`: tag + `gh release create` with the `.vsix` attached), adapted to this repo's CHANGELOG-driven, merge-to-`main` model — so it's automated rather than a local script.
+
+Publishing to the two marketplaces stays a separate, explicit step after the GitHub Release exists: **`scripts/publish-extension.sh vX.Y.Z`** (run from a checkout at that version). It does both steps below, skips a store that already serves the version, and waits until the public VS Code gallery lists it. Both stores get the release's own `.vsix`, never a rebuild:
+
+- **VS Code Marketplace:** `gh workflow run marketplace-publish.yml --ref main -f release_tag=vX.Y.Z`. [`.github/workflows/marketplace-publish.yml`](.github/workflows/marketplace-publish.yml) uses Trusted Publishing (`vsce publish --oidc`), so no token exists anywhere. It depends on a Trusted Publishing policy on the `PawelHuryn` publisher naming owner `phuryn`, repo `claude-usage`, workflow `marketplace-publish.yml` and environment `marketplace`. The `marketplace` GitHub environment admits only `main` and `v*` tags. Renaming the file or the environment breaks publishing until the policy is edited to match.
+- **Open VSX:** `gh release download vX.Y.Z --pattern "claude-usage-phuryn-X.Y.Z.vsix"`, then from `vscode-extension/` run `npm run publish:ovsx -- --vsix <that file>`. [`scripts/publish-ovsx.mjs`](vscode-extension/scripts/publish-ovsx.mjs) reads the token from `OVSX_PAT` / `OPEN_VSX_API_KEY` or `vscode-extension/.env` (gitignored), and falls back to reading the sibling `../grok-build-vscode/.env`: the namespace (`PawelHuryn`) is shared, so that file holds the same key.
+
+Both mirror the sibling repo's tools under this extension's own names, so neither repo's tooling overwrites the other's.
 
 **The release step asserts `vscode-extension/package.json`'s version equals the CHANGELOG version and fails loudly if not** — the `.vsix` filename embeds the package version, so a mismatch would mislabel the asset. If you forget the bump, the tag is still created but the Release step fails; bump `package.json` and create the Release by hand (`gh release create vX.Y.Z --notes-file <section> vscode-extension/<name>-X.Y.Z.vsix`), since a same-commit re-push won't re-add the heading to re-trigger the workflow.
 
@@ -158,7 +182,7 @@ Format rules the workflow relies on:
 
 **The TBD → date rule is the only step a human must remember at release time.** If you forget, the workflow still tags correctly, but the CHANGELOG entry on main reads `## v1.1.3 — TBD` forever. Fix-up commit can correct it, but it'll feel sloppy.
 
-Patch (`Z` increments) is the default for any release. Bump minor (`Y`) when a non-breaking user-visible feature lands (e.g. Today range button shipping alone would have been a minor in a different world). Bump major (`X`) only on breaking changes — there have been none and likely won't be soon. There's no automation around picking the right bump; the maintainer (or `/triage`) decides when writing the CHANGELOG heading on `DEV`.
+Patch (`Z` increments) is the default for any release. Bump minor (`Y`) when a non-breaking user-visible feature lands (e.g. Today range button shipping alone would have been a minor in a different world). Bump major (`X`) only on breaking changes — there have been none and likely won't be soon. The maintainer decides the bump when writing the CHANGELOG heading on `DEV`.
 
 ### Homebrew formula and self-referential SHA
 
@@ -172,8 +196,6 @@ Now that the auto-tag workflow exists, formula bumps use the tag-tarball URL (`a
 
 ## Weekly triage routine
 
-The repo has a self-contained slash command at [.claude/commands/triage.md](.claude/commands/triage.md) that automates the weekly PR/issue cleanup we used to ship v1.1.0: classify open items with Codex, merge no-brainers to DEV preserving authorship, run tests, close duplicates / scope-violations with friendly messages, bump CHANGELOG by patch, push DEV. **The routine never pushes to `main`** — release decisions stay with the maintainer.
+[The weekly triage routine](.claude/commands/triage.md) reads open GitHub PRs and issues and local `DEV` history, then writes a classification report under `logs/triage-*.log`. The runner passes the snapshot as data to a classifier with no tools. The maintainer acts on the report in an interactive session.
 
-Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). Logs go to `logs/triage-*.log`.
-
-If you're working on this repo and want to invoke the routine ad-hoc, just type `/triage` in Claude Code. Hard safety rails (test-passing gates, no security-sensitive auto-merges, no scope-changing merges, Codex sign-off required on closures) live inside `triage.md`.
+Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). To run the report on demand, use `/triage` in Claude Code or run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-triage.ps1` from the repository root.

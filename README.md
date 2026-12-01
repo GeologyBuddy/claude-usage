@@ -50,7 +50,7 @@ claude-usage dashboard
 
 > Homebrew has disabled installing a formula from an arbitrary raw URL, so tap the repo first (thanks @adrianlungu for the working incantation in #46).
 
-After install, the `claude-usage` command is on your `PATH` and accepts the same subcommands as `python cli.py` (`scan`, `today`, `stats`, `dashboard`).
+After install, the `claude-usage` command is on your `PATH` and accepts the same subcommands as `python cli.py` (`scan`, `today`, `week`, `stats`, `dashboard`).
 
 ### Any OS (uv tool / pipx)
 ```
@@ -81,7 +81,7 @@ cd claude-usage
 bash scripts/run-docker.sh
 ```
 
-Opens the dashboard at **http://localhost:9898**.
+The dashboard is available at **http://127.0.0.1:9898** on the Docker host.
 
 The script builds the image, then runs the container with:
 - `~/.claude` mounted **read-only** — the container can read your transcripts but cannot modify them
@@ -106,7 +106,7 @@ python cli.py week
 # Show all-time statistics (in terminal)
 python cli.py stats
 
-# Scan + open browser dashboard at http://localhost:8080
+# Scan + open browser dashboard at http://127.0.0.1:8080
 python cli.py dashboard
 
 # Custom host and port
@@ -136,38 +136,33 @@ Claude Code writes one JSONL file per session to `~/.claude/projects/`. Each lin
 
 `scanner.py` parses those files and stores the data in a SQLite database at `~/.claude/usage.db`.
 
-`dashboard.py` serves a single-page dashboard on `localhost:8080` with Chart.js charts (loaded from CDN). It auto-refreshes every 30 seconds and supports model filtering and a date-range dropdown with bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
+`dashboard.py` serves a single-page dashboard at `http://127.0.0.1:8080` by default, with Chart.js loaded from a CDN and checked by the browser for integrity. While the selected range includes today, the dashboard incrementally scans for new usage and refreshes the view every 30 seconds. Model and date filters have bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
 ---
 
 ## Cost estimates
 
-Costs are calculated using **Anthropic API pricing as of November 2026** ([claude.com/pricing#api](https://claude.com/pricing#api)).
+Costs are calculated using **Anthropic API pricing as of December 2026** ([platform.claude.com pricing](https://platform.claude.com/docs/en/about-claude/pricing)).
 
 **Only models whose name contains `fable`, `mythos`, `opus`, `sonnet`, or `haiku` are included in cost calculations.** Local models, unknown models, and any other model names are excluded (shown as `n/a`).
 
-| Model | Input | Output | Cache Write | Cache Read |
-|-------|-------|--------|------------|-----------|
-| claude-fable-5-2, claude-mythos-5-2 | $8.00/MTok | $40.00/MTok | $10.00/MTok | $0.20/MTok |
-| claude-fable-5-1 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $0.25/MTok |
-| claude-opus-5-5 | $4.00/MTok | $20.00/MTok | $5.00/MTok | $0.20/MTok |
-| claude-sonnet-5-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $0.10/MTok |
-| claude-haiku-5-5 ¹ | $0.10/MTok | $0.50/MTok | $0.125/MTok | $0.01/MTok |
-| claude-mythos-5-1 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $0.25/MTok |
-| claude-opus-5 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
-| claude-opus-4-1, claude-opus-4 | $15.00/MTok | $75.00/MTok | $18.75/MTok | $1.50/MTok |
-| claude-sonnet-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $0.20/MTok |
-| claude-sonnet-4 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $0.30/MTok |
-| claude-3-5-haiku | $0.80/MTok | $4.00/MTok | $1.00/MTok | $0.08/MTok |
-| claude-fable-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
-| claude-mythos-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
-| claude-opus-4-8 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
-| claude-opus-4-7 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
-| claude-opus-4-6 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
-| claude-sonnet-4-6 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $0.30/MTok |
-| claude-haiku-4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $0.10/MTok |
+| Model | Input | Output | Cache write (5 min) | Cache write (1 h) | Cache read |
+|-------|-------|--------|------------|------------|-----------|
+| claude-fable-5-2, claude-mythos-5-2 | $8.00/MTok | $40.00/MTok | $10.00/MTok | $16.00/MTok | $0.20/MTok |
+| claude-fable-5-1, claude-mythos-5-1 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $20.00/MTok | $0.25/MTok |
+| claude-fable-5, claude-mythos-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $20.00/MTok | $1.00/MTok |
+| claude-opus-5-5 | $4.00/MTok | $20.00/MTok | $5.00/MTok | $8.00/MTok | $0.20/MTok |
+| claude-opus-5, claude-opus-4-8 … 4-5 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $10.00/MTok | $0.50/MTok |
+| claude-sonnet-5-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $4.00/MTok | $0.10/MTok |
+| claude-sonnet-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $4.00/MTok | $0.20/MTok |
+| claude-sonnet-4-7 … 4-5 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $6.00/MTok | $0.30/MTok |
+| claude-haiku-5-5 (prompts up to 100K tokens) | $0.10/MTok | $0.50/MTok | $0.125/MTok | $0.20/MTok | $0.01/MTok |
+| claude-haiku-4-7 … 4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $2.00/MTok | $0.10/MTok |
+| claude-opus-4-1, claude-opus-4 | $15.00/MTok | $75.00/MTok | $18.75/MTok | $30.00/MTok | $1.50/MTok |
+| claude-sonnet-4 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $6.00/MTok | $0.30/MTok |
+| claude-3-5-haiku | $0.80/MTok | $4.00/MTok | $1.00/MTok | $1.60/MTok | $0.08/MTok |
 
-¹ Haiku 5.5 rates are for prompts up to 100K tokens. A turn whose prompt (input + cache read + cache write tokens) is over 100K tokens is priced at 5x on every rate. Cache Write is the 5-minute rate. 1-hour cache writes cost 2x the Input rate and are priced at that rate; turns whose transcript was pruned before v1.6.0 scanned it have no 5-minute / 1-hour split and stay at the 5-minute rate.
+Haiku 5.5 rates are for prompts up to 100K tokens. A turn whose prompt (input + cache read + cache write tokens) is over 100K tokens is priced at 5x on every rate. Claude Code writes most of its prompt cache with the 1-hour lifetime, which costs 2x the input rate; turns whose transcript was pruned before the split was backfilled stay at the 5-minute rate.
 
 A session can use several models (subagents often run a cheaper one). Each model's tokens are priced at that model's rate, so a session's cost is the sum of its main thread and its subagents.
 
@@ -198,7 +193,7 @@ See [vscode-extension/README.md](vscode-extension/README.md) for settings, comma
 |------|---------|
 | `scanner.py` | Parses JSONL transcripts, writes to `~/.claude/usage.db` |
 | `dashboard.py` | HTTP server + single-page HTML/JS dashboard |
-| `cli.py` | `scan`, `today`, `stats`, `dashboard` commands |
+| `cli.py` | `scan`, `today`, `week`, `stats`, `dashboard` commands |
 | `Formula/claude-usage.rb` | Homebrew formula — install with `brew tap phuryn/claude-usage` then `brew install phuryn/claude-usage/claude-usage` |
 | `vscode-extension/` | VS Code extension — embeds the dashboard inside VS Code |
 | `Dockerfile` | Container image definition |

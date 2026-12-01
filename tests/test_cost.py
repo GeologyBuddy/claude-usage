@@ -13,6 +13,7 @@ from unittest import mock
 
 import cli
 import dashboard
+import scanner
 from cli import calc_cost, get_pricing
 from scanner import (get_db, init_db, insert_turns, parse_jsonl_file, scan,
                      upsert_sessions, _cache_1h_tokens)
@@ -151,6 +152,39 @@ class TestScannerCache1h(unittest.TestCase):
     def test_scan_stores_the_split(self):
         scan(projects_dir=self.projects, db_path=self.db_path, verbose=False)
         self.assertEqual(self._one_hour(), {"m1": 500, "m2": 0})
+
+    def test_existing_turns_populate_new_session_split(self):
+        conn = get_db(self.db_path)
+        conn.executescript("""
+            CREATE TABLE sessions (session_id TEXT PRIMARY KEY, first_timestamp TEXT);
+            CREATE TABLE turns (
+                id INTEGER PRIMARY KEY, session_id TEXT, timestamp TEXT,
+                cache_creation_1h_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO sessions (session_id) VALUES ('sess-1');
+            INSERT INTO turns (session_id, cache_creation_1h_tokens) VALUES ('sess-1', 500);
+            INSERT INTO schema_meta VALUES ('cache_1h_backfill_done', '1');
+        """)
+        ensure_column = scanner._ensure_column
+
+        def interrupted(conn, table, column, decl):
+            added = ensure_column(conn, table, column, decl)
+            if column == "total_cache_creation_1h":
+                raise RuntimeError("interrupted migration")
+            return added
+
+        with mock.patch.object(scanner, "_ensure_column", side_effect=interrupted):
+            with self.assertRaises(RuntimeError):
+                init_db(conn)
+        conn.rollback()
+        self.assertNotIn("total_cache_creation_1h",
+                         {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")})
+        init_db(conn)
+        self.assertEqual(conn.execute(
+            "SELECT total_cache_creation_1h FROM sessions WHERE session_id = 'sess-1'"
+        ).fetchone()[0], 500)
+        conn.close()
 
     def test_backfill_fills_turns_scanned_before_the_column(self):
         scan(projects_dir=self.projects, db_path=self.db_path, verbose=False)
